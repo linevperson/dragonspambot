@@ -3,11 +3,12 @@ import logging
 import random
 import time
 import json
+from pathlib import Path
 from typing import List, Optional, Dict, Any
 
 logger = logging.getLogger(__name__)
 
-DB_PATH = "spam_bot.db"
+DB_PATH = str(Path(__file__).resolve().with_name("spam_bot.db"))
 
 
 class Database:

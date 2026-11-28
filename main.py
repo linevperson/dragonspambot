@@ -4,17 +4,6 @@ import os
 import sys
 from importlib import metadata
 from pathlib import Path
-from dotenv import load_dotenv
-import pyrogram
-
-from aiogram import Bot, Dispatcher
-from aiogram.filters import Command
-from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ParseMode
-
-from database import db
-from handlers import router
-from accounts import accounts
 
 # 1. Отключаем вывод ошибок от asyncio (убирает Task exception)
 logging.getLogger("asyncio").get_child_handler = lambda *args: None
@@ -32,20 +21,51 @@ logging.basicConfig(
 )
 
 logger = logging.getLogger(__name__)
+PROJECT_ROOT = Path(__file__).resolve().parent
+
+
+def has_kurigram():
+    try:
+        kurigram = metadata.distribution("kurigram")
+        import pyrogram
+
+        expected_module = Path(kurigram.locate_file("pyrogram/__init__.py")).resolve()
+        return (
+            Path(pyrogram.__file__).resolve() == expected_module
+            and pyrogram.__version__ == kurigram.version
+        )
+    except (ImportError, AttributeError):
+        return False
+
+
+def ensure_telegram_runtime():
+    if has_kurigram():
+        return True
+
+    venv = PROJECT_ROOT / ".qr-venv"
+    python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    if Path(sys.prefix).resolve() != venv.resolve() and python.is_file():
+        try:
+            os.execv(str(python), [str(python), str(PROJECT_ROOT / "main.py"), *sys.argv[1:]])
+        except OSError as exc:
+            logger.error("Не удалось запустить Python из %s (errno=%s)", venv, exc.errno)
+
+    logger.error("Нужен Kurigram из requirements.txt. Проверьте зависимости окружения .qr-venv.")
+    return False
 
 
 async def main():
-    """Main entry point - initialize and run both bots."""
-    try:
-        kurigram = metadata.distribution("kurigram")
-        expected_module = Path(kurigram.locate_file("pyrogram/__init__.py")).resolve()
-        if Path(pyrogram.__file__).resolve() != expected_module:
-            raise RuntimeError("Wrong Telegram library imported")
-    except (metadata.PackageNotFoundError, RuntimeError):
-        logger.error("Kurigram не найден или загружен другой пакет. Запустите .qr-venv/bin/python main.py")
-        return
+    """Main entry point - initialize and run the bot."""
+    from dotenv import load_dotenv
+    from aiogram import Bot, Dispatcher
+    from aiogram.client.default import DefaultBotProperties
+    from aiogram.enums import ParseMode
+    from accounts import accounts
+    from database import db
+    from handlers import router
+
     # Load environment variables
-    load_dotenv()
+    load_dotenv(PROJECT_ROOT / ".env")
     
     bot_token = os.getenv("BOT_TOKEN")
     admin_id = os.getenv("ADMIN_ID")
@@ -70,6 +90,7 @@ async def main():
     # Initialize database
     logger.info("Initializing database...")
     await db.init_db(admin_id)
+    accounts.prepare_admin_storage(admin_id)
     if await accounts.register_existing_admin(admin_id):
         logger.info("Existing administrator session linked")
     
@@ -183,6 +204,8 @@ async def main():
 
 
 if __name__ == "__main__":
+    if not ensure_telegram_runtime():
+        sys.exit(1)
     try:
         asyncio.run(main())
     except KeyboardInterrupt:

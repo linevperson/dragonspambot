@@ -1,5 +1,6 @@
 import os
 import sqlite3
+import stat
 import tempfile
 import unittest
 from pathlib import Path
@@ -47,3 +48,27 @@ class AdminSessionTests(unittest.IsolatedAsyncioTestCase):
         self.write_session(self.root / "user-sessions", "user_42", 42)
         with patch.dict(os.environ, {"ADMIN_ID": "42"}):
             self.assertEqual(self.manager.session_location(42), (self.root / "user-sessions", "user_42"))
+
+    async def test_startup_repairs_active_and_unfinished_sessions(self):
+        legacy = self.root / "qr-sessions"
+        regular = self.root / "user-sessions"
+        self.write_session(legacy, "dragon_spam_new_account", 42)
+        self.write_session(regular, "user_42", None)
+        legacy_file = legacy / "dragon_spam_new_account.session"
+        regular_file = regular / "user_42.session"
+        legacy.chmod(0o755)
+        regular.chmod(0o755)
+        legacy_file.chmod(0o644)
+        regular_file.chmod(0o644)
+
+        with patch.dict(os.environ, {"ADMIN_ID": "42"}):
+            self.manager.prepare_admin_storage(42)
+            with patch.object(Path, "chmod", side_effect=PermissionError):
+                self.manager.prepare_admin_storage(42)
+
+        self.assertEqual(stat.S_IMODE(legacy.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(regular.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(legacy_file.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(regular_file.stat().st_mode), 0o600)
+        self.assertEqual(self.manager.session_user_id(legacy_file), 42)
+        self.assertIsNone(self.manager.session_user_id(regular_file))

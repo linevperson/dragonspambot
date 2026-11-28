@@ -17,6 +17,7 @@ import qrcode
 
 from database import db
 from accounts import accounts
+from session_storage import SessionStorageError, log_account_error
 from spammer import flood_wait_remaining
 from spammer import normalize_group_destination
 from post_content import serialize_entities, bot_entities
@@ -296,7 +297,7 @@ async def account_connect(callback: CallbackQuery, state: FSMContext, user_id: i
     async with accounts.lock(user_id):
         if user_id != owner_id and not await db.is_authorized_user(user_id):
             return
-        if user_id in accounts.clients:
+        if accounts.has_live_client(user_id):
             await callback.message.answer("Аккаунт уже подключён.")
             return
         await state.clear()
@@ -327,8 +328,11 @@ async def account_connect(callback: CallbackQuery, state: FSMContext, user_id: i
         except Exception as exc:
             await accounts.cancel(user_id)
             await state.clear()
-            logger.warning("QR authorization setup failed: %s", type(exc).__name__)
-            await callback.message.answer("Не удалось создать QR-код. Попробуйте ещё раз.")
+            log_account_error(logger, "QR authorization setup failed", exc)
+            if isinstance(exc, PermissionError):
+                await callback.message.answer("Сервер не разрешает доступ к файлам Telegram-сессии. Администратору нужно проверить владельца и права папки сессий. Повторный QR это не исправит; существующая сессия не удалена.")
+            else:
+                await callback.message.answer("Не удалось создать QR-код. Попробуйте ещё раз.")
 
 
 async def wait_for_qr(qr, qr_message: Message, state: FSMContext, user_id: int, owner_id: int):
@@ -354,7 +358,7 @@ async def wait_for_qr(qr, qr_message: Message, state: FSMContext, user_id: int, 
     except asyncio.CancelledError:
         raise
     except Exception as exc:
-        logger.warning("QR authorization failed: %s", type(exc).__name__)
+        log_account_error(logger, "QR authorization failed", exc)
         async with accounts.lock(user_id):
             if user_id in accounts.pending and accounts.pending[user_id][0] is qr.client:
                 if isinstance(exc, ValueError) and str(exc) == "account_mismatch":
@@ -392,6 +396,12 @@ async def account_password(message: Message, state: FSMContext, user_id: int, ow
             return
         try:
             await accounts.password(user_id, password)
+        except SessionStorageError as exc:
+            log_account_error(logger, "Telegram session activation failed", exc)
+            await accounts.cancel(user_id)
+            await state.clear()
+            await message.answer("Сервер не разрешает доступ к файлам Telegram-сессии. Сообщите администратору; повторять пароль не нужно.")
+            return
         except ValueError as exc:
             if str(exc) == "account_mismatch":
                 await accounts.reject_mismatched(user_id)
@@ -844,8 +854,11 @@ async def choose_groups_save(message: Message, state: FSMContext, user_id: int, 
                     await message.answer("Кампания недоступна.", reply_markup=ReplyKeyboardRemove())
                     return
         except Exception as exc:
-            logger.warning("Group selection failed: %s", type(exc).__name__)
-            await message.answer("Не удалось проверить группу. Попробуйте ещё раз.")
+            log_account_error(logger, "Group selection failed", exc)
+            if isinstance(exc, PermissionError):
+                await message.answer("Не удалось открыть Telegram-сессию: сервер запрещает доступ к её файлам. Администратору нужно проверить владельца и права папки сессий. Группа не добавлена; сессия не удалена.")
+            else:
+                await message.answer("Не удалось проверить группу. Попробуйте ещё раз.")
             return
     title = escape(getattr(found, "title", None) or str(shared.chat_id))
     await message.answer(
