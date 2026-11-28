@@ -116,3 +116,44 @@ class AdminSessionTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(Path, "chmod", side_effect=denied), self.assertRaises(SessionStorageError) as error:
             prepare_storage(folder, "dragon_spam_new_account")
         self.assertEqual(error.exception.filename, str(sidecar))
+
+    async def test_panel_denied_directory_migrates_existing_admin_session(self):
+        legacy = self.root / "qr-sessions"
+        self.write_session(legacy, "dragon_spam_new_account", 42)
+        legacy.chmod(0o777)
+        original = legacy / "dragon_spam_new_account.session"
+        original.chmod(0o600)
+        denied = PermissionError(errno.EPERM, "panel denied chmod")
+        env = {"ADMIN_ID": "42", "API_ID": "123", "API_HASH": "test"}
+
+        with patch.dict(os.environ, env), patch.object(Path, "chmod", side_effect=denied):
+            with self.assertLogs("accounts", "INFO"):
+                self.manager.prepare_admin_storage(42)
+            client = self.manager.new_client(42)
+            restarted = accounts_module.AccountManager()
+            restarted.root = self.root
+            self.assertEqual(restarted.session_location(42), (self.manager.recovery_folder, "user_42"))
+
+        recovered = self.manager.recovery_folder / "user_42.session"
+        self.assertEqual(Path(client.workdir), recovered.parent)
+        self.assertEqual(self.manager.session_user_id(recovered), 42)
+        self.assertEqual(self.manager.session_user_id(original), 42)
+        self.assertEqual(stat.S_IMODE(recovered.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(recovered.parent.stat().st_mode), 0o700)
+
+    async def test_panel_denied_directory_can_start_new_qr_in_private_storage(self):
+        regular = self.root / "user-sessions"
+        regular.mkdir()
+        regular.chmod(0o777)
+        denied = PermissionError(errno.EPERM, "panel denied chmod")
+        client = SimpleNamespace(workdir=self.manager.recovery_folder, name="user_99", connect=AsyncMock(return_value=False))
+        qr = SimpleNamespace(recreate=AsyncMock())
+
+        with patch.dict(os.environ, {"API_ID": "123", "API_HASH": "test"}), \
+                patch.object(Path, "chmod", side_effect=denied), \
+                patch.object(accounts_module, "Client", return_value=client) as factory, \
+                patch.object(accounts_module, "QRLogin", return_value=qr), self.assertLogs("accounts"):
+            self.assertIs(await self.manager.begin_qr(99), qr)
+
+        self.assertEqual(Path(factory.call_args.kwargs["workdir"]), self.manager.recovery_folder)
+        qr.recreate.assert_awaited_once()

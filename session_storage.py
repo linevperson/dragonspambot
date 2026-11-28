@@ -2,8 +2,11 @@
 import errno
 import logging
 import os
+import sqlite3
 import stat
+import tempfile
 import traceback
+from contextlib import closing
 from pathlib import Path
 
 
@@ -13,7 +16,7 @@ class SessionStorageError(PermissionError):
         self.stage = stage
 
 
-def secure_path(path, mode, *, directory=False):
+def secure_path(path, mode, *, directory=False, allow_fixed_mode=False):
     """Protect session files even on hosts that prohibit changing directory modes."""
     path = Path(path)
     try:
@@ -35,7 +38,7 @@ def secure_path(path, mode, *, directory=False):
             return
         # Some panels fix directories at 0755 and deny chmod. Others may
         # traverse such a directory, but must not be able to replace its files.
-        if (directory and chmod_error is not None and stat.S_ISDIR(info.st_mode)
+        if (allow_fixed_mode and directory and chmod_error is not None and stat.S_ISDIR(info.st_mode)
                 and info.st_uid in (0, os.geteuid()) and actual_mode & ~0o755 == 0):
             return
         if chmod_error is not None:
@@ -45,7 +48,7 @@ def secure_path(path, mode, *, directory=False):
         raise SessionStorageError("permissions", path, exc) from exc
 
 
-def prepare_storage(folder, name):
+def prepare_storage(folder, name, *, allow_fixed_mode=True):
     """Check an existing session before opening it; never delete/recreate it."""
     folder = Path(folder)
     # Keep SQLite-created sessions and journals private from the outset. This
@@ -55,7 +58,7 @@ def prepare_storage(folder, name):
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     except PermissionError as exc:
         raise SessionStorageError("mkdir", folder, exc) from exc
-    secure_path(folder, 0o700, directory=True)
+    secure_path(folder, 0o700, directory=True, allow_fixed_mode=allow_fixed_mode)
     if not os.access(folder, os.R_OK | os.W_OK | os.X_OK):
         raise SessionStorageError("directory_access", folder, PermissionError(errno.EACCES, "Access denied"))
     for suffix in (".session", ".session-journal", ".session-wal", ".session-shm"):
@@ -64,6 +67,34 @@ def prepare_storage(folder, name):
             secure_path(path, 0o600)
             if not os.access(path, os.R_OK | os.W_OK):
                 raise SessionStorageError("file_access", path, PermissionError(errno.EACCES, "Access denied"))
+
+
+def migrate_session(source, destination, user_id):
+    """Snapshot a matching session into a prepared private directory."""
+    if source.parent.is_symlink():
+        raise SessionStorageError("migration_source", source.parent, PermissionError(errno.ELOOP, "Unexpected session source"))
+    for path in (source, *(source.with_name(source.name + suffix) for suffix in ("-journal", "-wal", "-shm"))):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            if path == source:
+                raise
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            raise SessionStorageError("migration_source", path, PermissionError(errno.EACCES, "Unsafe session source"))
+
+    # A SQLite backup includes committed WAL data, and the old file stays intact.
+    with tempfile.TemporaryDirectory(dir=destination.parent) as temp_dir:
+        snapshot = Path(temp_dir) / "snapshot.session"
+        with closing(sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True, timeout=1)) as old, \
+                closing(sqlite3.connect(snapshot)) as new:
+            old.backup(new)
+            row = new.execute("SELECT user_id FROM sessions LIMIT 1").fetchone()
+            if not row or row[0] != user_id:
+                raise ValueError("account_mismatch")
+        secure_path(snapshot, 0o600)
+        if not destination.exists():
+            snapshot.replace(destination)
 
 
 def log_account_error(logger, event, exc):

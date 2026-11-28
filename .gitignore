@@ -5,6 +5,7 @@ spam_bot.db
 __pycache__/
 *.py[cod]
 user-sessions/
+.telegram-sessions/
 .qr-venv/
 spam_bot.db.backup-*
 .env.example

@@ -4,13 +4,14 @@ import logging
 import os
 import sqlite3
 import uuid
+from contextlib import closing
 from pathlib import Path
 
 from pyrogram import Client
 from pyrogram.qrlogin import QRLogin
 
 from database import db
-from session_storage import prepare_storage, log_account_error
+from session_storage import log_account_error, migrate_session, prepare_storage
 
 logger = logging.getLogger(__name__)
 
@@ -55,22 +56,28 @@ class AccountManager:
             return True
         folder, name = self.session_location(user_id)
         path = folder / f"{name}.session"
-        return bool(await db.get_account(user_id)) and path.is_file()
+        return bool(await db.get_account(user_id)) and self.session_user_id(path) == user_id
 
     @staticmethod
     def session_user_id(path):
         if not path.is_file():
             return None
         try:
-            with sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=1) as conn:
+            with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=1)) as conn:
                 row = conn.execute("SELECT user_id FROM sessions LIMIT 1").fetchone()
                 return row[0] if row else None
         except sqlite3.Error:
             return None
 
+    @property
+    def recovery_folder(self):
+        return self.root / ".telegram-sessions"
+
     def session_location(self, user_id):
         folder = self.root / "user-sessions"
         name = f"user_{user_id}"
+        if (self.recovery_folder / f"{name}.session").is_file():
+            return self.recovery_folder, name
         if self.session_user_id(folder / f"{name}.session") == user_id:
             return folder, name
         admin_id = os.getenv("ADMIN_ID", "")
@@ -81,14 +88,38 @@ class AccountManager:
                 return legacy_folder, legacy_name
         return folder, name
 
+    def prepare_session(self, user_id, folder, name):
+        if folder == self.recovery_folder:
+            prepare_storage(folder, name, allow_fixed_mode=False)
+            return folder, name
+        try:
+            prepare_storage(folder, name)
+        except PermissionError as exc:
+            log_account_error(logger, "Using private fallback for Telegram session storage", exc)
+            recovery = self.recovery_folder
+            recovery_name = f"user_{user_id}"
+            prepare_storage(recovery, recovery_name, allow_fixed_mode=False)
+            source = folder / f"{name}.session"
+            destination = recovery / f"{recovery_name}.session"
+            if self.session_user_id(source) == user_id and not destination.exists():
+                try:
+                    migrate_session(source, destination, user_id)
+                except (OSError, sqlite3.Error, ValueError) as migration_error:
+                    log_account_error(logger, "Could not migrate Telegram session; QR login is available in private storage", migration_error)
+                else:
+                    logger.info("Existing Telegram session recovered into private storage")
+            return recovery, recovery_name
+        return folder, name
+
     def prepare_admin_storage(self, admin_id):
         regular = (self.root / "user-sessions", f"user_{admin_id}")
         active = self.session_location(admin_id)
         # The active legacy session and the QR fallback can live separately.
-        for folder, name in dict.fromkeys((regular, active)):
+        locations = (active,) if active[0] == self.recovery_folder else dict.fromkeys((regular, active))
+        for folder, name in locations:
             try:
-                prepare_storage(folder, name)
-            except PermissionError as exc:
+                self.prepare_session(admin_id, folder, name)
+            except (OSError, sqlite3.Error, ValueError) as exc:
                 log_account_error(logger, "Startup session storage check failed", exc)
 
     async def register_existing_admin(self, admin_id):
@@ -102,13 +133,14 @@ class AccountManager:
 
     def new_client(self, user_id):
         folder, name = self.session_location(user_id)
-        prepare_storage(folder, name)
+        folder, name = self.prepare_session(user_id, folder, name)
         return Client(name, api_id=int(os.environ["API_ID"]),
                       api_hash=os.environ["API_HASH"], workdir=str(folder), sleep_threshold=0)
 
     async def activate(self, user_id, client):
         try:
-            prepare_storage(Path(client.workdir), client.name)
+            folder = Path(client.workdir)
+            prepare_storage(folder, client.name, allow_fixed_mode=folder != self.recovery_folder)
             me = await client.get_me()
             if me.id != user_id:
                 raise ValueError("account_mismatch")
@@ -136,7 +168,8 @@ class AccountManager:
             if await client.connect():
                 await self.activate(user_id, client)
                 return None
-            prepare_storage(Path(client.workdir), client.name)
+            folder = Path(client.workdir)
+            prepare_storage(folder, client.name, allow_fixed_mode=folder != self.recovery_folder)
             self.pending[user_id] = (client, None, None)
             qr = QRLogin(client)
             await qr.recreate()
