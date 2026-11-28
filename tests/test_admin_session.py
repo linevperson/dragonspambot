@@ -1,3 +1,4 @@
+import errno
 import os
 import sqlite3
 import stat
@@ -8,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import accounts as accounts_module
+from session_storage import SessionStorageError, prepare_storage
 
 
 class AdminSessionTests(unittest.IsolatedAsyncioTestCase):
@@ -72,3 +74,45 @@ class AdminSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stat.S_IMODE(regular_file.stat().st_mode), 0o600)
         self.assertEqual(self.manager.session_user_id(legacy_file), 42)
         self.assertIsNone(self.manager.session_user_id(regular_file))
+
+    async def test_panel_can_deny_chmod_on_readable_session_directories(self):
+        legacy = self.root / "qr-sessions"
+        regular = self.root / "user-sessions"
+        self.write_session(legacy, "dragon_spam_new_account", 42)
+        legacy_file = legacy / "dragon_spam_new_account.session"
+        legacy_file.chmod(0o600)
+        legacy.chmod(0o755)
+        regular.mkdir(mode=0o700)
+        regular.chmod(0o755)
+        env = {"ADMIN_ID": "42", "API_ID": "123", "API_HASH": "test"}
+
+        with patch.dict(os.environ, env), patch.object(Path, "chmod", side_effect=PermissionError(errno.EPERM, "panel denied chmod")):
+            self.manager.new_client(42)
+            self.manager.new_client(99)
+            with sqlite3.connect(legacy_file) as conn:
+                conn.execute("PRAGMA journal_mode=DELETE")
+                conn.execute("UPDATE sessions SET user_id = 43")
+                journal = legacy_file.with_suffix(".session-journal")
+                self.assertEqual(stat.S_IMODE(journal.stat().st_mode), 0o600)
+                conn.rollback()
+
+        self.assertEqual(self.manager.session_user_id(legacy_file), 42)
+
+    async def test_panel_cannot_bypass_private_files_or_writable_directories(self):
+        folder = self.root / "qr-sessions"
+        self.write_session(folder, "dragon_spam_new_account", 42)
+        sidecar = folder / "dragon_spam_new_account.session-wal"
+        sidecar.touch()
+        (folder / "dragon_spam_new_account.session").chmod(0o600)
+        sidecar.chmod(0o644)
+        denied = PermissionError(errno.EPERM, "panel denied chmod")
+
+        folder.chmod(0o775)
+        with patch.object(Path, "chmod", side_effect=denied), self.assertRaises(SessionStorageError) as error:
+            prepare_storage(folder, "dragon_spam_new_account")
+        self.assertEqual(error.exception.filename, str(folder))
+
+        folder.chmod(0o755)
+        with patch.object(Path, "chmod", side_effect=denied), self.assertRaises(SessionStorageError) as error:
+            prepare_storage(folder, "dragon_spam_new_account")
+        self.assertEqual(error.exception.filename, str(sidecar))

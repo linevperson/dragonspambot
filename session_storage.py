@@ -13,26 +13,34 @@ class SessionStorageError(PermissionError):
         self.stage = stage
 
 
-def secure_path(path, mode):
-    """Avoid redundant chmod (some isolated hosts prohibit it entirely).
-
-    A denied chmod is NOT ignored if permissions still expose the session.
-    Symlinks are rejected rather than changing permissions outside storage.
-    """
+def secure_path(path, mode, *, directory=False):
+    """Protect session files even on hosts that prohibit changing directory modes."""
     path = Path(path)
     try:
         info = path.lstat()
         if stat.S_ISLNK(info.st_mode):
             raise PermissionError(errno.ELOOP, "Session storage cannot be a symlink", str(path))
+        check_type = stat.S_ISDIR if directory else stat.S_ISREG
+        if not check_type(info.st_mode):
+            raise PermissionError(errno.EACCES, "Unexpected session storage type", str(path))
+        chmod_error = None
         if stat.S_IMODE(info.st_mode) != mode:
             try:
                 path.chmod(mode)
-            except PermissionError:
-                # Another process may already have applied the requested mode.
-                if stat.S_IMODE(path.lstat().st_mode) != mode:
-                    raise
-        if stat.S_IMODE(path.lstat().st_mode) != mode:
-            raise PermissionError(errno.EACCES, "Session permissions were not applied", str(path))
+            except PermissionError as exc:
+                chmod_error = exc
+            info = path.lstat()
+        actual_mode = stat.S_IMODE(info.st_mode)
+        if check_type(info.st_mode) and actual_mode == mode:
+            return
+        # Some panels fix directories at 0755 and deny chmod. Others may
+        # traverse such a directory, but must not be able to replace its files.
+        if (directory and chmod_error is not None and stat.S_ISDIR(info.st_mode)
+                and info.st_uid in (0, os.geteuid()) and actual_mode & ~0o755 == 0):
+            return
+        if chmod_error is not None:
+            raise chmod_error
+        raise PermissionError(errno.EACCES, "Session permissions were not applied", str(path))
     except PermissionError as exc:
         raise SessionStorageError("permissions", path, exc) from exc
 
@@ -47,7 +55,7 @@ def prepare_storage(folder, name):
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     except PermissionError as exc:
         raise SessionStorageError("mkdir", folder, exc) from exc
-    secure_path(folder, 0o700)
+    secure_path(folder, 0o700, directory=True)
     if not os.access(folder, os.R_OK | os.W_OK | os.X_OK):
         raise SessionStorageError("directory_access", folder, PermissionError(errno.EACCES, "Access denied"))
     for suffix in (".session", ".session-journal", ".session-wal", ".session-shm"):
